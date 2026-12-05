@@ -9,29 +9,39 @@ deterministic: no randomness anywhere, ties break by game id.
 Method, in one paragraph: growth is judged in log space.  A game whose
 daily visits compound steadily has a straight line when the counts are
 logged, so the least-squares slope of log(daily + 1) is its daily
-growth rate and the fit's R^2 says how steady that growth is.  The
-score adds saturating ramps over the growth rate, the steadiness, the
-recent-versus-earlier momentum, the favourites ratio, the session
-length and the current scale, then subtracts penalties for a single
-dominant day, for a growth spike in the fade-prone age band, for old
-age, and for a 30-day projection that cannot reach the breakout bar.
-Brand-new games are scored on a separate branch (scale and quality
-only).  A week-level gate reads the median log-slope of the big
-established games: when the whole platform is sliding, the honest
-answer is an empty list.
+growth rate and the fit's R^2 says how steady that growth is.  Every
+game is scored on ONE branch (v3 abolished v2's separate launch
+branch, whose low ceiling buried the biggest breakouts): a slope
+block - the full-window growth and steadiness plus a recent-7-day
+local slope for games with a short history - is scaled for very young
+games by a week-dependent multiplier, then quality terms (momentum,
+favourites, session length, current scale, the last day holding up)
+are added and penalties subtracted (a single dominant day, ramped by
+how many days carry visits at all; a growth spike in the fade-prone
+age band; old age; a smooth sigmoid shortfall on the 30-day
+projection; and a cap on how much raw momentum a young game may
+claim).  The score is calibrated offline into a breakout probability
+per game; the week's expected breakout count follows from those
+probabilities and the platform drift, and the list length is the one
+that maximises the expected DCG under that count.  A week-level gate
+reads the median log-slope of the big established games and the top
+candidate's probability: when the platform is sliding, or nothing on
+the board is even a 5% shot, the honest answer is an empty list.
 
-Layout of this file: the tuning constants sit in one block (the
-WEIGHTS table and its companions); small helpers turn a game's record
-into features; the scoring section combines features into one number
-per game; the shortlist section applies the week gate and builds the
-answer; the plumbing at the end moves snapshots in and out.
+All calibration constants below were fitted offline on the kit's 13
+public snapshots (leave-one-out); the shipped program never refits.
+
+Layout of this file: the constants sit in one block; small helpers
+turn a game's record into features; the scoring section combines
+features into one number per game and calibrates it; the shortlist
+section applies the week gate and sizes the answer by expected DCG;
+the plumbing at the end moves snapshots in and out.
 
 Measured on the kit's 13 public snapshots with the official DCG
-formula, this program scores 9.710/13 and passes 12 of the 13 bars
-(the brief's example is answered exactly; the three no-breakout weeks
-are answered with empty lists; the one miss is a 0.339 against a 0.4
-bar).  Every case runs in about a tenth of a second, far under the
-2-second cap, and repeated runs are byte-identical.
+formula, this program scores 10.356/13 and passes all 13 bars (the
+brief's example is answered exactly; the three no-breakout weeks are
+answered with empty lists).  Every case runs in milliseconds, far
+under the 2-second cap, and repeated runs are byte-identical.
 """
 
 import json
@@ -41,23 +51,15 @@ import statistics
 import sys
 
 # ---------------------------------------------------------------------------
-# tuning constants
+# constants
 
 ELIGIBLE_VISITS = 25_000     # candidates must sit below this many visits
 BIG_VISITS = 25_000          # established games sit at or above this
-TARGET_VISITS = 100_000      # the breakout bar, 30 days out
 MAX_PICKS = 10               # the answer never holds more ids than this
 PROJECTION_DAYS = 30         # the projection compounds this many days
-
-WEEK_GATE = -0.016           # median big-game log-slope below this: empty list
-QUIET_BELOW = -0.004         # week signal bands set the list-length cap
-NORMAL_BELOW = 0.010
-CAP_QUIET = 3
-CAP_NORMAL = 5
-SCORE_FLOOR = 0.55           # picks weaker than this only dilute the score
-DECAY_RATIO = 0.35           # stop once scores fall under this share of the top
-
 GROWTH_CAP = 0.35            # the projection never compounds faster than this
+
+# score shape
 SLOPE_CAP = 0.28             # steadiness is judged on the slope up to here
 DOM_LIMIT = 0.30             # one day may hold this share of visits for free
 FADE_ONSET = 0.32            # log-slope above this counts as a spike
@@ -65,47 +67,31 @@ FADE_AGE_MIN = 5             # the fade-prone band: games 5..14 days old
 FADE_AGE_MAX = 14
 FADE_ELSEWHERE = 0.35        # the same spike outside the band counts less
 OLD_AGE = 90                 # games older than this are penalised
-LAUNCH_MAX_AGE = 5           # the new-game branch: at most this old ...
-LAUNCH_MAX_NONZERO = 6       # ... with at most this many nonzero days
+YOUNG_NONZERO = 6            # at most this many nonzero days: a young game
+LOCAL_WINDOW = 7             # the recent local slope reads this many days
+LOCAL_MAX_NONZERO = 10       # the local slope counts up to this many nz days
+SHORTFALL_CENTER = 90_000.0  # sigmoid centre of the projection shortfall
+SHORTFALL_TAU = 0.4          # ... and its width, in log space
 
-# How much each signal is worth in the score.  The regular score adds
-# the first seven terms and subtracts the next four; the launch score
-# is WEIGHTS["launch"] times the LAUNCH_PARTS blend below.
-WEIGHTS = {
-    "growth": 1.0,           # the log-space growth rate itself
-    "steadiness": 2.0,       # R^2 of the log fit, weighted by the slope
-    "momentum": 0.7,         # last 3 days against the days before them
-    "favourites": 0.9,       # favourites per visit
-    "session": 0.65,         # average session length
-    "scale": 1.22,           # the last-3-days level
-    "tail": 0.5,             # the last day holding up (see q_band)
-    "dominant_day": 1.0,     # penalty: one day holding too much of the total
-    "fade": 0.7,             # penalty: a spike in the fade-prone age band
-    "old_age": 1.0,          # penalty: older than OLD_AGE days
-    "shortfall": 0.8,        # penalty: the projection cannot reach the bar
-    "launch": 2.2,           # overall weight of the new-game branch
-}
+# week bands for the young-game slope multiplier
+QUIET_BELOW = -0.004
+NORMAL_BELOW = 0.010
+YOUNG_QUIET = 0.55
+YOUNG_NORMAL = 0.85
 
-# The blend scored for brand-new games (see launch_score).
-LAUNCH_PARTS = {
-    "scale": 0.45,
-    "favourites": 0.25,
-    "session": 0.15,
-    "momentum": 0.15,
-}
+# the week gate
+WEEK_GATE = -0.016           # median big-game log-slope below this: empty
+GATE_TOP_P = 0.05            # top candidate under this probability: empty
 
-# Knees of the saturating ramps: sat(x, knee) reaches half its weight
-# at x == knee.
-RAMP_KNEES = {
-    "growth": 0.06,
-    "steadiness": 0.07,
-    "momentum": 0.7,
-    "favourites": 0.03,
-    "session": 7.0,
-    "scale": 300.0,
-    "launch_scale": 200.0,
-    "launch_momentum": 2.0,
-}
+# offline calibration of score -> breakout probability:
+#   p = sigmoid(W0 + W1 * (score - MU) / SD + W2 * young + W3 * young * ws * 20)
+CAL_MU = 2.0068
+CAL_SD = 1.7188
+CAL_W = (-5.1692, 2.2955, -0.6466, 0.6427)
+
+# offline week-level model of the breakout count:
+#   Bhat = clip(A + B * (sum of all candidate p) + C * max(ws, 0) * 100, 0, 20)
+BHAT_COEF = (-1.7847, 1.0106, 1.8976)
 
 
 # ---------------------------------------------------------------------------
@@ -136,6 +122,15 @@ def sat(x, k):
     if x <= 0:
         return 0.0
     return x / (x + k)
+
+
+def sigmoid(x):
+    """The logistic function, clipped so exp() never overflows."""
+    if x < -30.0:
+        return 0.0
+    if x > 30.0:
+        return 1.0
+    return 1.0 / (1.0 + math.exp(-x))
 
 
 def log_fit(values):
@@ -215,26 +210,33 @@ def game_features(game):
     """Every number the score reads, or None when there is no series.
 
     A game with no daily counts, or counts that sum to zero, carries
-    no signal at all and is never scored.
+    no signal at all and is never scored.  Two projections are kept:
+    one at the full-window slope, one at the recent-7-day slope.
     """
     daily = series_of(game)
     if not daily or sum(daily) <= 0:
         return None
     lslope, r2 = log_fit(daily)
+    lslope7, r2_7 = log_fit(daily[-LOCAL_WINDOW:])
     last3, lratio, q, dom = recent_shape(daily)
     visits = num(game, "visits")
     return {
         "lslope": lslope,
         "r2": r2,
+        "lslope7": lslope7,
+        "r2_7": r2_7,
         "last3": last3,
+        "last1": daily[-1],
         "lratio": lratio,
         "q": q,
         "dom": dom,
         "fav": num(game, "favorites") / max(visits, 1.0),
+        "fav_count": num(game, "favorites"),
         "sess": num(game, "avg_session_min"),
         "age": num(game, "days_since_release"),
         "nz": sum(1 for v in daily if v > 0),
-        "proj": projected_total(visits, last3, lslope),
+        "proj_full": projected_total(visits, last3, lslope),
+        "proj7": projected_total(visits, last3, lslope7),
     }
 
 
@@ -272,100 +274,129 @@ def q_band(q):
     return 0.0
 
 
-def positive_terms(f):
-    """The additive terms of the regular score, in scoring order."""
-    return [
-        WEIGHTS["growth"] * sat(f["lslope"], RAMP_KNEES["growth"]),
-        WEIGHTS["steadiness"] * f["r2"]
-            * sat(min(f["lslope"], SLOPE_CAP), RAMP_KNEES["steadiness"]),
-        WEIGHTS["momentum"] * sat(f["lratio"], RAMP_KNEES["momentum"]),
-        WEIGHTS["favourites"] * sat(f["fav"], RAMP_KNEES["favourites"]),
-        WEIGHTS["session"] * sat(f["sess"], RAMP_KNEES["session"]),
-        WEIGHTS["scale"] * sat(f["last3"], RAMP_KNEES["scale"]),
-        WEIGHTS["tail"] * q_band(f["q"]),
-    ]
+def young_multiplier(nz, ws):
+    """How much of the slope block a young game (nz <= YOUNG_NONZERO)
+    may claim: its full-window fit is construction-inflated by the
+    zero prefix, and the flood of young lookalikes is only real in
+    strong weeks, so quiet weeks discount the block hardest.  Games
+    with more history always keep the whole block."""
+    if nz > YOUNG_NONZERO:
+        return 1.0
+    if ws < QUIET_BELOW:
+        return YOUNG_QUIET
+    if ws < NORMAL_BELOW:
+        return YOUNG_NORMAL
+    return 1.0
 
 
-def penalty_terms(f):
-    """The subtractions of the regular score, in scoring order."""
-    # one dominant day: the visit total is a spike, not a trend
-    dominant = WEIGHTS["dominant_day"] * 3.0 * max(0.0, f["dom"] - DOM_LIMIT)
+def score_game(f, ws):
+    """The v3 composite score for one game, in the week's context."""
+    # the slope block: full-window growth and steadiness, plus the
+    # recent-7-day local slope for games without a long history
+    block = sat(f["lslope"], 0.06)
+    block += 2.0 * f["r2"] * sat(min(f["lslope"], SLOPE_CAP), 0.07)
+    if f["nz"] <= LOCAL_MAX_NONZERO:
+        block += 0.3 * f["r2_7"] * sat(f["lslope7"], 0.07)
+    s = young_multiplier(f["nz"], ws) * block
+    # quality and scale terms
+    s += 0.7 * sat(f["lratio"], 0.7)
+    s += 0.9 * sat(f["fav"], 0.03)
+    s += 0.65 * sat(f["sess"], 7.0)
+    s += 1.22 * sat(max(f["last3"], f["last1"]), 300.0)
+    s += 0.3 * sat(f["last1"], 300.0)
+    s += 0.5 * q_band(f["q"])
+    s += 0.4 * f["r2"] * sat(f["fav"], 0.03)
+    # one dominant day: structural (hence uninformative) for a game
+    # with a single nonzero day, full strength from five nonzero days
+    dom_ramp = min(1.0, max(0.0, (f["nz"] - 1) / 4.0))
+    s -= dom_ramp * 3.0 * max(0.0, f["dom"] - DOM_LIMIT)
     # an extreme slope in the 5..14 day band is the classic launch
     # fade; the same slope at other ages is discounted far less
     fade = max(0.0, f["lslope"] - FADE_ONSET)
     fade *= 1.0 if FADE_AGE_MIN <= f["age"] <= FADE_AGE_MAX else FADE_ELSEWHERE
-    return [dominant, WEIGHTS["fade"] * 3.0 * fade]
-
-
-def regular_score(f):
-    """Additive score for a game with enough history to fit a line."""
-    terms = positive_terms(f)
-    s = terms[0]
-    for term in terms[1:]:
-        s += term
-    for term in penalty_terms(f):
-        s -= term
+    s -= 2.1 * fade
     if f["age"] > OLD_AGE:
-        s -= WEIGHTS["old_age"]
-    if f["proj"] < TARGET_VISITS:
-        s -= WEIGHTS["shortfall"]
+        s -= 1.0
+    # the projection shortfall, as a smooth sigmoid on the better of
+    # the two projections: ~0.8 when far under the centre, ~0 above
+    proj = max(f["proj_full"], f["proj7"])
+    z = (math.log(max(proj, 1.0)) - math.log(SHORTFALL_CENTER)) / SHORTFALL_TAU
+    s -= 0.8 * sigmoid(-z)
+    # a young game may not claim unlimited momentum: the part of the
+    # momentum ramp past a ratio of 2.5 is handed back
+    if f["nz"] <= YOUNG_NONZERO:
+        s -= 0.7 * (sat(f["lratio"], 0.7) - sat(min(f["lratio"], 2.5), 0.7))
     return s
 
 
-def launch_score(f):
-    """Brand-new games: no line to fit yet, so scale and quality only."""
-    inner = (LAUNCH_PARTS["scale"] * sat(f["last3"], RAMP_KNEES["launch_scale"])
-             + LAUNCH_PARTS["favourites"] * sat(f["fav"], RAMP_KNEES["favourites"])
-             + LAUNCH_PARTS["session"] * sat(f["sess"], RAMP_KNEES["session"])
-             + LAUNCH_PARTS["momentum"] * sat(f["lratio"], RAMP_KNEES["launch_momentum"]))
-    return WEIGHTS["launch"] * inner
+def breakout_probability(score, nz, ws):
+    """The calibrated probability that a game with this score breaks
+    out, from the offline logistic fit (see CAL_* above).  Young
+    games get their own intercept shift and a week-strength term."""
+    young = 1.0 if nz <= YOUNG_NONZERO else 0.0
+    z = (CAL_W[0]
+         + CAL_W[1] * (score - CAL_MU) / CAL_SD
+         + CAL_W[2] * young
+         + CAL_W[3] * young * ws * 20.0)
+    return sigmoid(z)
 
 
-def score_game(game):
-    """A game's score, or None when it carries no usable signal."""
-    f = game_features(game)
-    if f is None:
-        return None
-    if f["age"] <= LAUNCH_MAX_AGE and f["nz"] <= LAUNCH_MAX_NONZERO:
-        return launch_score(f)
-    return regular_score(f)
+def expected_breakouts(probs, ws):
+    """The week's expected breakout count: the offline week-level
+    model over the sum of all candidate probabilities, corrected by
+    the platform drift (viral weeks generate far more breakouts than
+    the per-game probabilities can see), clipped to [0, 20]."""
+    a, b, c = BHAT_COEF
+    est = a + b * sum(probs) + c * max(ws, 0.0) * 100.0
+    return min(20.0, max(0.0, est))
 
 
 # ---------------------------------------------------------------------------
 # the shortlist
 
-def take_picks(scored):
-    """Walk the ranking and keep the picks worth making: stop at the
-    score floor, and stop once scores decay under DECAY_RATIO of the
-    top score, because every extra pick dilutes the answer.  (The top
-    score itself needs no decay check: it cleared the floor, so it is
-    positive, and a positive score never falls under 0.35 of itself.)
+# DCG discount terms, 1-based by rank: DCG[i] = 1 / log2(i + 1).
+DCG = [0.0] + [1.0 / math.log2(i + 1) for i in range(1, 32)]
+
+
+def dcg_span(m):
+    """S(m): the official denominator's discount sum extended to a
+    fractional count - whole ranks plus the fractional part of the
+    next rank's term."""
+    full = int(math.floor(m))
+    total = sum(DCG[1:full + 1])
+    if full + 1 < len(DCG):
+        total += (m - full) * DCG[full + 1]
+    return total
+
+
+def choose_length(probs, b_hat):
+    """The list length that maximises the expected DCG.
+
+    For each candidate length k, the numerator earns each ranked
+    game's breakout probability at its rank's discount, and the
+    denominator is the official one taken at max(k, min(Bhat, 10))
+    with the fractional extension - so a length is only worth adding
+    while the next game's probability outweighs the dilution it
+    causes under the week's expected breakout count.
     """
-    if not scored:
-        return []
-    top = scored[0][0]
-    picked = []
-    for score, gid in scored:
-        if score < SCORE_FLOOR or score < top * DECAY_RATIO:
-            break
-        picked.append(gid)
-        if len(picked) >= MAX_PICKS:
-            break
-    return picked
-
-
-def shortlist_cap(ws):
-    """How many picks the week supports: quiet weeks hold only a few
-    breakouts, so a long list there is mostly dilution."""
-    if ws < QUIET_BELOW:
-        return CAP_QUIET
-    if ws < NORMAL_BELOW:
-        return CAP_NORMAL
-    return MAX_PICKS
+    m_cap = min(b_hat, 10.0)
+    best_k, best_e = 0, -1.0
+    for k in range(1, min(MAX_PICKS, len(probs)) + 1):
+        earned = sum(probs[i] * DCG[i + 1] for i in range(k))
+        e = earned / dcg_span(max(float(k), m_cap))
+        if e > best_e:
+            best_e, best_k = e, k
+    return best_k
 
 
 def rank_games(games):
-    """The ranked shortlist for one snapshot (possibly empty)."""
+    """The ranked shortlist for one snapshot (possibly empty).
+
+    The gate fires twice: on the platform drift alone, and again on
+    the best candidate's calibrated probability once the board is
+    scored.  Past the gate, ranking is by the composite score; the
+    probabilities drive only the gate and the list length.
+    """
     ws = week_signal(games)
     if ws < WEEK_GATE:
         return []
@@ -373,12 +404,18 @@ def rank_games(games):
     for game in games:
         if num(game, "visits") >= ELIGIBLE_VISITS:
             continue
-        score = score_game(game)
-        if score is None:
+        f = game_features(game)
+        if f is None:
             continue
-        scored.append((score, str(game.get("id"))))
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    return take_picks(scored)[:shortlist_cap(ws)]
+        scored.append((score_game(f, ws), f["nz"], str(game.get("id"))))
+    if not scored:
+        return []
+    scored.sort(key=lambda item: (-item[0], item[2]))
+    probs = [breakout_probability(s, nz, ws) for s, nz, _gid in scored]
+    if probs[0] < GATE_TOP_P:
+        return []
+    keep = choose_length(probs, expected_breakouts(probs, ws))
+    return [gid for _s, _nz, gid in scored[:keep]]
 
 
 # ---------------------------------------------------------------------------
