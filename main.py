@@ -5,6 +5,20 @@ Reads one snapshot (a JSON list of games) and writes {"ranked": [...]}
 with the ids of the games expected to pass 100,000 visits within the
 next 30 days, likeliest first.  Offline, standard library only,
 deterministic: no randomness anywhere, ties break by game id.
+
+Method, in one paragraph: growth is judged in log space.  A game whose
+daily visits compound steadily has a straight line when the counts are
+logged, so the least-squares slope of log(daily + 1) is its daily
+growth rate and the fit's R^2 says how steady that growth is.  The
+score adds saturating ramps over the growth rate, the steadiness, the
+recent-versus-earlier momentum, the favourites ratio, the session
+length and the current scale, then subtracts penalties for a single
+dominant day, for a growth spike in the fade-prone age band, for old
+age, and for a 30-day projection that cannot reach the breakout bar.
+Brand-new games are scored on a separate branch (scale and quality
+only).  A week-level gate reads the median log-slope of the big
+established games: when the whole platform is sliding, the honest
+answer is an empty list.
 """
 
 import json
@@ -17,9 +31,14 @@ ELIGIBLE_VISITS = 25_000     # candidates must sit below this many visits
 BIG_VISITS = 25_000          # established games sit at or above this
 TARGET_VISITS = 100_000      # the breakout bar, 30 days out
 MAX_PICKS = 10               # the answer never holds more ids than this
-GATE = -0.018                # median slope below this: a no-breakout week
-LIST_LENGTHS = {"quiet": 3, "normal": 5, "viral": 10}
-SCORE_FLOOR = 0.02           # picks weaker than this only dilute the score
+
+WEEK_GATE = -0.016           # median big-game log-slope below this: empty list
+QUIET_BELOW = -0.004         # week signal bands set the list-length cap
+NORMAL_BELOW = 0.010
+CAP_QUIET = 3
+CAP_NORMAL = 5
+SCORE_FLOOR = 0.55           # picks weaker than this only dilute the score
+DECAY_RATIO = 0.35           # stop once scores fall under this share of the top
 
 
 # ---------------------------------------------------------------------------
@@ -45,213 +64,216 @@ def series_of(game):
     return out
 
 
-def lin_slope(values):
-    """Least-squares slope of values regressed on 0..n-1."""
+def sat(x, k):
+    """Saturating ramp: x / (x + k) for positive x, else 0."""
+    if x <= 0:
+        return 0.0
+    return x / (x + k)
+
+
+def log_fit(values):
+    """Least squares on log(values + 1) against 0..n-1.
+
+    Returns (slope, r_squared): the daily growth rate of a steady
+    compounder and how straight the logged line is.  R^2 is floored
+    at 0; a constant series has slope 0 and R^2 0.
+    """
     n = len(values)
     if n < 2:
-        return 0.0
+        return 0.0, 0.0
+    logs = [math.log(v + 1.0) for v in values]
     mean_x = (n - 1) / 2.0
-    mean_y = sum(values) / n
+    mean_y = sum(logs) / n
     num_acc = 0.0
     den_acc = 0.0
-    for i, value in enumerate(values):
+    for i, y in enumerate(logs):
         dx = i - mean_x
-        num_acc += dx * (value - mean_y)
+        num_acc += dx * (y - mean_y)
         den_acc += dx * dx
     if den_acc == 0:
-        return 0.0
-    return num_acc / den_acc
-
-
-def norm_slope(series):
-    """Daily-growth slope normalised by the series mean (per-day rate)."""
-    if not series:
-        return 0.0
-    mean = sum(series) / len(series)
-    if mean <= 0:
-        return 0.0
-    return lin_slope(series) / mean
-
-
-def bump(x, peak, sigma):
-    """Gaussian bump: 1.0 at the peak, fading with distance."""
-    return math.exp(-0.5 * ((x - peak) / sigma) ** 2)
-
-
-def ramp(x, knee, floor=0.3):
-    """Saturating ramp in (floor, 1): a low value discounts, never vetoes."""
-    if x <= 0:
-        return floor
-    return floor + (1.0 - floor) * (x / (x + knee))
+        return 0.0, 0.0
+    slope = num_acc / den_acc
+    intercept = mean_y - slope * mean_x
+    ss_res = 0.0
+    ss_tot = 0.0
+    for i, y in enumerate(logs):
+        fit = intercept + slope * i
+        ss_res += (y - fit) ** 2
+        ss_tot += (y - mean_y) ** 2
+    if ss_tot <= 0:
+        return slope, 0.0
+    r2 = 1.0 - ss_res / ss_tot
+    return slope, max(0.0, min(1.0, r2))
 
 
 # ---------------------------------------------------------------------------
-# decision 1: what kind of week is it?
+# per-game features
 
-def week_type(games):
-    """Classify the week from the big games' median normalised slope.
+def game_features(game):
+    """Every number the score reads, or None when there is no series.
 
-    Anchors seen in practice: about -0.023 when nothing breaks out,
-    near -0.01 in a quiet week, near 0 in a normal week, near +0.026
-    in a viral week.  Below the gate the only passing answer is empty.
+    A game with no daily counts, or counts that sum to zero, carries
+    no signal at all and is never scored.
     """
-    slopes = [norm_slope(series_of(g)) for g in games
-              if num(g, "visits") >= BIG_VISITS]
-    if not slopes:
-        return "normal"
-    med = statistics.median(slopes)
-    if med < GATE:
-        return "none"
-    if med < -0.005:
-        return "quiet"
-    if med < 0.013:
-        return "normal"
-    return "viral"
-
-
-# ---------------------------------------------------------------------------
-# decision 2: which games?  (one multiplicative score per game)
-
-def regular_score(game):
-    """Score a game with enough history for its slope to mean something.
-
-    Every factor sits in (0, 1] and they multiply, so every signal has
-    to agree before a game ranks well.
-    """
-    visits = num(game, "visits")
-    age = num(game, "days_since_release")
-    if age > 60:
-        return 0.0            # older games never broke out in practice
     daily = series_of(game)
     if not daily or sum(daily) <= 0:
-        return 0.0
+        return None
     n = len(daily)
-    mean = sum(daily) / n
-    slope = lin_slope(daily) / mean
-
-    # steady exponential growth, peaking near 0.17/day
-    f_slope = bump(slope, 0.17, 0.13)
-
-    # no acceleration: second-half slope minus first-half slope near 0;
-    # the penalty is very wide, because genuine breakouts routinely
-    # show large positive acceleration on this normalisation; it also
-    # relaxes for short series (e.g. a 7-day example)
-    half = n // 2
-    if half >= 2 and n - half >= 2:
-        accel = (lin_slope(daily[half:]) - lin_slope(daily[:half])) / mean
+    lslope, r2 = log_fit(daily)
+    last3 = sum(daily[-3:]) / len(daily[-3:])
+    if n > 3:
+        earlier = daily[:-3]
+        prev = sum(earlier) / len(earlier)
+        lratio = math.log((last3 + 1.0) / (prev + 1.0))
     else:
-        accel = 0.0
-    f_accel = bump(accel, 0.0, 0.55 * math.sqrt(14.0 / n))
-
-    # recent momentum: last 3 days against the days before them
-    last3 = daily[-3:]
-    prev = daily[:-3]
-    last_mean = sum(last3) / len(last3)
-    if prev:
-        prev_mean = sum(prev) / len(prev)
-        if prev_mean > 0:
-            ratio = last_mean / prev_mean
-        else:
-            ratio = 20.0 if last_mean > 0 else 0.0
-        if ratio <= 0:
-            f_ratio = 0.05
-        elif ratio < 2.0:
-            f_ratio = (ratio / 2.0) ** 1.2
-        elif ratio <= 4.0:
-            f_ratio = 1.0
-        else:
-            f_ratio = (4.0 / ratio) ** 0.4
-        # the last day against the last-3 mean: 1.0-1.5x is healthy,
-        # below 0.8x the spike already faded
-        q = (daily[-1] / last_mean) if last_mean > 0 else 0.0
-        if q < 0.8:
-            f_last = 0.7 * (q / 0.8) ** 2
-        elif q < 1.0:
-            f_last = 0.7 + 0.3 * (q - 0.8) / 0.2
-        elif q <= 1.5:
-            f_last = 1.0
-        else:
-            f_last = 1.5 / q
-    else:
-        f_ratio = 0.5
-        f_last = 0.5
-
-    # no dominant day: the biggest day stays under 25% of the total
+        lratio = 0.0
+    q = (daily[-1] / last3) if last3 > 0 else 0.0
     dom = max(daily) / sum(daily)
-    f_dom = 1.0 if dom <= 0.25 else (0.25 / dom) ** 2
+    visits = num(game, "visits")
+    fav = num(game, "favorites") / max(visits, 1.0)
+    sess = num(game, "avg_session_min")
+    age = num(game, "days_since_release")
+    nz = sum(1 for v in daily if v > 0)
 
-    # quality: favorites ratio and session length (soft floors)
-    f_fav = ramp(num(game, "favorites") / max(visits, 1.0), 0.04)
-    f_sess = ramp(num(game, "avg_session_min"), 8.0)
-
-    # thin history: under 10 days the score is discounted
-    if age < 10:
-        f_age = 0.45 + 0.55 * (age / 10.0)
-    else:
-        f_age = 1.0
-
-    # sustained-growth projection: compound the last-3-days level at
-    # the fitted slope (capped) for 30 days; the game must plausibly
-    # reach the 100,000 bar together with the visits it already has
-    growth = min(max(slope, 0.0), 0.25)
-    projected = 0.0
-    level = last_mean
+    # 30-day projection: compound the last-3-days level at the fitted
+    # log growth rate (capped) and add the visits already banked
+    growth = math.exp(lslope) - 1.0
+    growth = max(0.0, min(0.35, growth))
+    projected = visits
+    level = last3
     for _ in range(30):
         level *= 1.0 + growth
         projected += level
-    reach = (visits + projected) / TARGET_VISITS
-    # soft knee at the bar: falling short discounts gently, never vetoes
-    f_proj = 1.0 if reach >= 1.0 else reach ** 0.75
 
-    return (f_slope * f_accel * f_ratio * f_last * f_dom
-            * f_fav * f_sess * f_age * f_proj)
+    return {
+        "lslope": lslope,
+        "r2": r2,
+        "last3": last3,
+        "lratio": lratio,
+        "q": q,
+        "dom": dom,
+        "fav": fav,
+        "sess": sess,
+        "age": age,
+        "nz": nz,
+        "proj": projected,
+    }
 
 
-def is_launch(game):
-    """A brand-new game: released within 4 days, at most 4 nonzero days."""
-    if num(game, "days_since_release") > 4:
-        return False
-    return sum(1 for v in series_of(game) if v > 0) <= 4
+def week_signal(games):
+    """Median log-slope of the big established games.
+
+    The platform's own drift is the week's fingerprint: strongly
+    negative in a week where nothing breaks out, near zero in a
+    normal week, positive in a viral one.
+    """
+    slopes = []
+    for game in games:
+        if num(game, "visits") < BIG_VISITS:
+            continue
+        daily = series_of(game)
+        if len(daily) < 2:
+            continue
+        slope, _r2 = log_fit(daily)
+        slopes.append(slope)
+    if not slopes:
+        return 0.0
+    return statistics.median(slopes)
 
 
-def launch_score(game):
-    """Launches are scored on quality and scale only - no slope yet."""
-    visits = num(game, "visits")
-    f_fav = ramp(num(game, "favorites") / max(visits, 1.0), 0.04)
-    f_sess = ramp(num(game, "avg_session_min"), 8.0)
-    f_scale = 0.3 + 0.7 * min(1.0, visits / 20_000)
-    return f_fav * f_sess * f_scale
+# ---------------------------------------------------------------------------
+# scoring
 
+def q_band(q):
+    """The last day against the last-3 mean: 0.8..1.6 is a healthy top,
+    a collapse under 0.5 means the spike has already faded."""
+    if 0.8 <= q <= 1.6:
+        return 1.0
+    if q > 0.5:
+        return 0.5
+    return 0.0
+
+
+def regular_score(f):
+    """Additive score for a game with enough history to fit a line."""
+    s = 1.0 * sat(f["lslope"], 0.06)
+    s += 2.0 * f["r2"] * sat(min(f["lslope"], 0.28), 0.07)
+    s += 0.7 * sat(f["lratio"], 0.7)
+    s += 0.9 * sat(f["fav"], 0.03)
+    s += 0.65 * sat(f["sess"], 7.0)
+    s += 1.22 * sat(f["last3"], 300.0)
+    s += 0.5 * q_band(f["q"])
+    # one dominant day: the visit total is a spike, not a trend
+    s -= 1.0 * 3.0 * max(0.0, f["dom"] - 0.30)
+    # extreme slope in the 5..14 day band is the classic launch fade;
+    # the same slope at other ages is discounted far less
+    fade = max(0.0, f["lslope"] - 0.32)
+    fade *= 1.0 if 5 <= f["age"] <= 14 else 0.35
+    s -= 0.7 * 3.0 * fade
+    if f["age"] > 90:
+        s -= 1.0
+    if f["proj"] < TARGET_VISITS:
+        s -= 0.8
+    return s
+
+
+def launch_score(f):
+    """Brand-new games: no line to fit yet, so scale and quality only."""
+    inner = (0.45 * sat(f["last3"], 200.0)
+             + 0.25 * sat(f["fav"], 0.03)
+             + 0.15 * sat(f["sess"], 7.0)
+             + 0.15 * sat(f["lratio"], 2.0))
+    return 2.2 * inner
+
+
+def score_game(game):
+    """A game's score, or None when it carries no usable signal."""
+    f = game_features(game)
+    if f is None:
+        return None
+    if f["age"] <= 5 and f["nz"] <= 6:
+        return launch_score(f)
+    return regular_score(f)
+
+
+# ---------------------------------------------------------------------------
+# the shortlist
 
 def rank_games(games):
     """The ranked shortlist for one snapshot (possibly empty)."""
-    kind = week_type(games)
-    if kind == "none":
+    ws = week_signal(games)
+    if ws < WEEK_GATE:
         return []
-    limit = LIST_LENGTHS[kind]
-    regular = []
-    launches = []
+    scored = []
     for game in games:
         if num(game, "visits") >= ELIGIBLE_VISITS:
             continue
-        if is_launch(game):
-            launches.append((launch_score(game), game.get("id")))
-        else:
-            score = regular_score(game)
-            if score >= SCORE_FLOOR:
-                regular.append((score, game.get("id")))
-    regular.sort(key=lambda item: (-item[0], str(item[1])))
-    picked = [gid for _score, gid in regular[:limit]]
-    if kind == "viral" and launches:
-        # in a viral week the newest launches are real candidates too:
-        # cap the regular picks so the best launches fill the bottom
-        picked = picked[:7]
-        launches.sort(key=lambda item: (-item[0], str(item[1])))
-        for _score, gid in launches:
-            if len(picked) >= MAX_PICKS:
-                break
-            picked.append(gid)
-    return picked
+        score = score_game(game)
+        if score is None:
+            continue
+        scored.append((score, str(game.get("id"))))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+
+    picked = []
+    top = None
+    for score, gid in scored:
+        if score < SCORE_FLOOR:
+            break
+        if top is None:
+            top = score
+        elif score < top * DECAY_RATIO:
+            break
+        picked.append(gid)
+        if len(picked) >= MAX_PICKS:
+            break
+
+    if ws < QUIET_BELOW:
+        cap = CAP_QUIET
+    elif ws < NORMAL_BELOW:
+        cap = CAP_NORMAL
+    else:
+        cap = MAX_PICKS
+    return picked[:cap]
 
 
 # ---------------------------------------------------------------------------
