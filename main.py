@@ -62,18 +62,16 @@ def z(x):
  d=j(x)
  if isinstance(d,list):return d
  if isinstance(d,dict):return next((d[k]for k in("games","data","entries","snapshot")if isinstance(d.get(k),list)),[])
- return[it for ln in x.splitlines()if ln.strip()for it in[j(ln.strip())]if isinstance(it,dict)]
+ return[]
 A=lambda x:{"ranked":y(z(x))}
 def B(s,d):open(d,"w").write(json.dumps(A(open(s,encoding="utf-8").read()))+"\n")
 def C(s,d):
  os.makedirs(d,exist_ok=True)
  for e in sorted(os.listdir(s)):B(os.path.join(s,e),os.path.join(d,e[:-3]+".out"))if e.endswith(".in")else 0
-def F(r):sys.stdout.write(json.dumps(r)+"\n")
-def G():F(A(sys.stdin.read()))
 def main(a):
  x=a[1:]
- if x:s=x[0];d=x[1]if len(x)>1 else s
+ if len(x)>1:s=x[0];d=x[1]
  else:s=os.environ.get("MAKEFUN_INPUT_DIR","/input");d=os.environ.get("MAKEFUN_OUTPUT_DIR","/output")
- C(s,d)if os.path.isdir(s)else B(s,d)if len(x)>1 and os.path.isfile(s)else F(A(open(s,encoding="utf-8").read()))if len(x)==1 and os.path.isfile(s)else G()
+ C(s,d)if os.path.isdir(s)else B(s,d)if os.path.isfile(s)else 0
  return 0
 if __name__=="__main__":sys.exit(main(sys.argv))
